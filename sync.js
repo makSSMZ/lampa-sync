@@ -1,0 +1,331 @@
+/* Lampa Sync 0.1.1 — standalone, opt-in. No endpoint or account embedded. */
+(function () {
+    'use strict';
+    if (window.__lampaSyncV1) return;
+    window.__lampaSyncV1 = true;
+    function defaults() { return {}; }
+    function boot() {
+        var L = window.Lampa, T = L.Timeline, A = L.SettingsApi;
+        if (!T || !T.listener || !T.update || !T.view || !A || !L.Input) {
+            L.Noty.show('Таймкоды · обновите Lampa');
+            return;
+        }
+        var state = null, database, draft = defaults(), fields = {}, loading = true;
+        var active, timer, busy = false, retry = false, applying = false, note = '';
+        var uid = 'private_timeline', interval = 15000;
+        function notify(msg) { L.Noty.show('Таймкоды · ' + msg); }
+        function profile() { return T.filename ? T.filename() : 'file_view'; }
+        function ready() { return state && state.profile === profile() && !state.expired; }
+        function server(input) {
+            var url = new URL(input.indexOf('://') < 0 ? 'https://' + input : input);
+            var loopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
+            if (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) throw Error();
+            if (loopback && location.protocol === 'http:' && !window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+                throw new Error('local-address');
+            }
+            if (url.username || url.password || url.search || url.hash || url.pathname !== '/') throw Error();
+            return url.origin;
+        }
+        function request(config, action, body) {
+            var headers = {'Content-Type': 'application/json'};
+            if (config.token) headers.Authorization = 'Bearer ' + config.token;
+            var controller = window.AbortController ? new AbortController() : null;
+            var opts = {method: 'POST', headers: headers, body: JSON.stringify(body),
+                credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store'};
+            if (controller) opts.signal = controller.signal;
+            return new Promise(function (resolve, reject) {
+                var timeout = setTimeout(function () {
+                    if (controller) controller.abort();
+                    reject(0);
+                }, 10000);
+                fetch(config.url + '/v1/' + action, opts).then(function (res) {
+                    if (!res.ok) throw res.status;
+                    return res.json();
+                }).then(function (data) { clearTimeout(timeout); resolve(data); },
+                        function (err) { clearTimeout(timeout); reject(err); });
+            });
+        }
+        // Separate from Lampa.Storage and its settings export. Same-origin JS can still access IndexedDB.
+        function persist() {
+            if (!database) return;
+            try {
+                var tx = database.transaction('session', 'readwrite');
+                tx.onabort = function () { notify('Не удалось записать настройки на устройство'); };
+                var table = tx.objectStore('session');
+                if (state) table.put(state, 'current');
+                else table.delete('current');
+            } catch (_) { notify('Хранилище недоступно'); }
+        }
+        function show() {
+            var current = state || draft;
+            var status = loading ? 'Подождите…' : !database ? 'Нет доступа к IndexedDB' :
+                !state ? 'Отключено. Заполните данные и нажмите «Войти».' :
+                state.expired ? 'Ключ отозван или истёк. Выйдите и войдите снова.' :
+                !ready() ? 'Пауза. Открыт другой профиль Lampa.' :
+                (note || 'Подключение…') + ' · В очереди ' + Object.keys(state.queue).length;
+            var lines = {address: current.url || 'HTTPS-адрес вашего сервера',
+                login: current.login || 'Пользователь сервера таймкодов',
+                connect: state ? 'Устройство подключено. Для смены сервера сначала выйдите.' :
+                    'Введите пароль сервера. Пароль не сохраняется.',
+                sync: status, iina: state && state.iina ? 'Включено · нужен плагин в IINA' :
+                    'Выключено · только для Mac с внешним плеером IINA'};
+            Object.keys(lines).forEach(function (name) {
+                if (fields[name]) fields[name].find('.settings-param__descr').text(lines[name]);
+            });
+        }
+        function button(key, title, description, click) {
+            A.addParam({component: uid, param: {name: uid+'_'+key, type:'button'},
+                field:{name:title, description:description || ' '},
+                onRender:function (item) { fields[key] = item; show(); }, onChange:click});
+        }
+        function edit(title, value, password, fn) {
+            L.Input.edit({title:title, value:value || '', password:password, nosave:true,
+                free:true, confirmOnly:true}, function (v) { if (v) fn(v.trim()); });
+        }
+        function configure(key, label) {
+            if (loading || state) return notify('Для смены данных сначала выйдите');
+            edit(label, draft[key], false, function (value) {
+                try { draft[key] = key === 'url' ? server(value) : value; }
+                catch (error) {
+                    return notify(error.message === 'local-address' ?
+                        'Для локального сервера откройте Lampa на этом компьютере через localhost' :
+                        'Нужен адрес HTTPS без пути или HTTP на localhost');
+                }
+                show();
+            });
+        }
+        function login() {
+            if (state || loading || !database) return;
+            if (!draft.url || !draft.login) return notify('Заполните адрес и логин');
+            edit('Пароль сервера таймкодов', '', true, function (pass) {
+                var config = {url:draft.url, login:draft.login, profile:profile(), rev:{}, queue:{}, since:0};
+                loading = true; show();
+                request(config, 'login', {login:config.login, password:pass}).then(function (reply) {
+                    if (!/^[\w-]{43}$/.test(reply.token)) throw Error();
+                    config.token = reply.token;
+                    state = config; draft = defaults(); loading = false; note = '';
+                    persist(); show(); sync(true);
+                }).catch(function (err) {
+                    loading = false; show();
+                    notify(err === 401 ? 'Проверьте логин и пароль' : err === 429 ?
+                        'Повторите через минуту' : 'Нет связи с сервером или неверный ответ');
+                });
+            });
+        }
+        function confirmAction(title, fn) {
+            function back() { L.Controller.toggle('settings_component'); }
+            L.Select.show({title:title, items:[{title:'Отмена'}, {title:'Подтвердить', yes:true}],
+                onBack:back, onSelect:function (item) { back(); if (item.yes) fn(); }});
+        }
+        function logout() {
+            if (!state) return;
+            confirmAction('Выйти и удалить ключ и очередь с устройства?', function () {
+                var old = state;
+                state = active = null; note = ''; clearTimeout(timer);
+                persist(); show();
+                request(old, 'logout', {}).then(function () { notify('Устройство отключено'); },
+                    function () { notify('Ключ удалён локально. Отзыв на сервере не подтверждён.'); });
+            });
+        }
+        function clean(hash, data) {
+            if (!data || !/^-?[1-9]\d{0,15}$/.test(String(hash))) return;
+            var duration = Math.round(+data.duration || 0), time = Math.round(+data.time || 0);
+            var percent = Math.round(+data.percent || 0);
+            if (duration < 0 || duration > 604800 || time < 0 || time > 604800 || percent < 0 || percent > 100) return;
+            var item = {hash:String(hash), time:duration ? Math.min(time,duration) : time, duration:duration, percent:percent};
+            if (typeof data.card === 'string' && /^[a-z0-9_]{1,64}$/.test(data.card)) {
+                item.card = data.card;
+                if (/^\d{1,6}$/.test(data.episode) && /^\d{1,6}$/.test(data.season)) {
+                    item.season = +data.season; item.episode = +data.episode;
+                }
+            }
+            return item;
+        }
+        function apply(items) {
+            if (!items.length) return;
+            applying = true;
+            try {
+                var bulk = items.length > 6 && T.read && T.filename;
+                var all = bulk && L.Storage.get(profile(), {});
+                items.forEach(function (raw) {
+                    var item = clean(raw.hash, raw);
+                    if (!item) return;
+                    item.updated = raw.updated;
+                    if (bulk) {
+                        var hash = item.hash;
+                        delete item.hash;
+                        all[hash] = item;
+                    } else {
+                        item.received = true;
+                        T.update(item);
+                    }
+                });
+                if (bulk) { L.Storage.set(profile(), all); T.read(); }
+            } finally { applying = false; }
+        }
+        function enqueue(item) {
+            if (!ready() || !item) return;
+            state.queue[item.hash] = item;
+            persist();
+            clearTimeout(timer);
+            timer = setTimeout(sync, 450);
+        }
+        function sync(manual) {
+            if (!ready()) { show(); return; }
+            if (busy) { retry = true; return; }
+            busy = true;
+            var s = state, sent = {}, changes = [], more = false;
+            Object.keys(s.queue).slice(0,100).forEach(function (key) {
+                sent[key] = s.queue[key];
+                changes.push(Object.assign({base:s.rev[key] || 0}, sent[key]));
+            });
+            request(s, 'sync', {since:s.since, changes:changes}).then(function (reply) {
+                if (s !== state || !ready()) return;
+                var incoming = {}, conflicts = 0;
+                reply.ack.forEach(function (row) {
+                    var k = row.hash;
+                    if (!sent[k]) return;
+                    if (s.queue[k] === sent[k]) delete s.queue[k];
+                    s.rev[k] = row.rev;
+                    if (row.conflict) {
+                        conflicts++;
+                        if (!s.queue[k]) incoming[k] = row;
+                    }
+                });
+                reply.items.forEach(function (row) {
+                    var k = row.hash;
+                    s.since = Math.max(s.since, row.rev);
+                    if (!clean(k,row) || s.queue[k] || (s.rev[k] || 0) >= row.rev) return;
+                    s.rev[k] = row.rev; incoming[k] = row;
+                });
+                apply(Object.keys(incoming).map(function (k) { return incoming[k]; }));
+                more = reply.more || Object.keys(s.queue).length > 0;
+                note = more ? 'Синхронизация…' : 'Синхронизировано в ' + new Date().toLocaleTimeString();
+                if (changes.length || reply.items.length) persist();
+                if (conflicts) notify('Принята более новая версия с сервера');
+                else if (manual && !more) notify('Готово · записей ' + Object.keys(s.rev).length);
+            }).catch(function (err) {
+                if (state !== s) return;
+                if (err === 401) { s.expired = true; persist(); }
+                note = err === 400 ? 'Сервер отклонил данные' : 'Нет связи · повтор автоматически';
+                if (manual) notify(s.expired ? 'Войдите заново' : note);
+            }).then(function () {
+                busy = false; show();
+                if (more || retry) { retry = false; setTimeout(sync, 50); }
+            });
+        }
+        function importLocal() {
+            if (!ready()) return notify('Сначала войдите');
+            confirmAction('Отправить недостающие таймкоды текущего профиля?', function () {
+                if (!ready()) return;
+                var local = L.Storage.get(profile(), {}), n = 0;
+                Object.keys(local).forEach(function (k) {
+                    if (state.rev[k] || state.queue[k]) return;
+                    var row = clean(k, typeof local[k] === 'number' ? {percent:local[k]} : local[k]);
+                    if (row && (row.percent || row.time)) { state.queue[k] = row; n++; }
+                });
+                persist(); notify('К отправке ' + n); sync();
+            });
+        }
+        // Non-secret, short-lived URL comparison key. Never send the stream URL to the API.
+        function fingerprint(url) {
+            try { url = decodeURI(url); } catch (_) {}
+            var a = 5381, b = 2166136261;
+            for (var i=0; i<url.length; i++) {
+                a = ((a*33) ^ url.charCodeAt(i)) >>> 0;
+                b = Math.imul(b ^ url.charCodeAt(i), 16777619) >>> 0;
+            }
+            return ('00000000'+a.toString(16)).slice(-8)+('00000000'+b.toString(16)).slice(-8);
+        }
+        function offer(d) {
+            if (!ready() || !state.iina || !d || !d.timeline || d.iptv || !/^https?:\/\//i.test(d.url)) return;
+            if (L.Storage.field(d.torrent_hash ? 'player_torrent' : 'player') !== 'iina') return;
+            var item = clean(d.timeline.hash, d.timeline);
+            if (!item) return;
+            var url = L.Torserver && L.Torserver.toPlayUrl ? L.Torserver.toPlayUrl(d.url) : d.url.replace('&preload','&play');
+            request(state, 'offer', {mark:item, fp:fingerprint(url)}).catch(function () { notify('IINA · нет связи с сервером'); });
+        }
+        function checkpoint() {
+            if (!ready() || !active || active.stop_recording || active.waiting_for_user || !active.duration || !active.time) return;
+            var item = clean(active.hash, active);
+            if (item && active.lastSyncSecond !== item.time) {
+                active.lastSyncSecond = item.time;
+                enqueue(item);
+            }
+        }
+        T.listener.follow('update', function (e) {
+            if (!applying && ready() && e.data) enqueue(clean(e.data.hash, e.data.road));
+        });
+        L.Player.listener.follow('create', function (e) {
+            var tl = e.data && e.data.timeline;
+            if (!ready() || !tl || !state.rev[tl.hash] || state.queue[tl.hash]) return;
+            var last = T.view(tl.hash, tl);
+            tl.time = last.time; tl.duration = last.duration; tl.percent = last.percent;
+        });
+        L.Player.listener.follow('start', function (d) { active = ready() && d ? d.timeline : null; });
+        L.Player.listener.follow('destroy', function () { active = null; });
+        L.Player.listener.follow('external', offer);
+        if (L.PlayerVideo && L.PlayerVideo.listener) L.PlayerVideo.listener.follow('pause', checkpoint);
+        setInterval(function () { if (ready()) { checkpoint(); sync(); } }, interval);
+        document.addEventListener('visibilitychange', function () {
+            if (ready()) { if (document.hidden) checkpoint(); sync(); }
+        });
+        window.addEventListener('online', function () { sync(); });
+        window.addEventListener('focus', function () { if (ready()) sync(); });
+        var position = false;
+        try {
+            position = L.Settings.main().render().find('[data-component="player"]').length > 0;
+        } catch (_) { /* Other builds append the section at the end. */ }
+        A.addComponent({component:uid, after:position ? 'player' : undefined, name:'Мои таймкоды',
+            icon:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg>'});
+        button('address','Адрес сервера','',function () { configure('url','Адрес сервера'); });
+        button('login','Логин','',function () { configure('login','Логин сервера'); });
+        button('connect','Войти с паролем','',login);
+        button('sync','Синхронизировать сейчас','',function () { if (ready()) sync(true); else notify('Проверьте подключение и профиль'); });
+        button('import','Загрузить прежние таймкоды','Только отсутствующие на сервере. Существующие записи сохранятся.',importLocal);
+        button('iina','Связь с IINA','',function () {
+            if (!ready()) return notify('Сначала войдите');
+            state.iina = !state.iina; persist(); show();
+        });
+        button('logout','Выйти','Удаляет ключ и очередь на этом устройстве. Локальный прогресс останется.',logout);
+        button('info','Как пользоваться · 0.1.1','На всех устройствах войдите под одним логином. В плеере Lampa выберите «Продолжить» или «Спрашивать».',function () {
+            notify('Откройте тот же фильм или серию. Интервал обмена — 15 секунд.');
+        });
+        function failed() { loading = false; database = null; show(); }
+        try {
+            var open = indexedDB.open('lampa_private_timeline_v1', 1);
+            open.onupgradeneeded = function () { open.result.createObjectStore('session'); };
+            open.onerror = failed;
+            open.onsuccess = function () {
+                database = open.result;
+                var load = database.transaction('session').objectStore('session').get('current');
+                load.onerror = failed;
+                load.onsuccess = function () {
+                    state = load.result || null; loading = false; show();
+                    if (ready()) sync();
+                };
+            };
+        } catch (_) { failed(); }
+    }
+    var tries = 0, started = false;
+    function start() {
+        if (started) return;
+        if (!window.Lampa || !window.Lampa.Listener) {
+            if (++tries < 1200) setTimeout(start, 100);
+            else window.__lampaSyncV1 = false;
+            return;
+        }
+        if (!window.appready) {
+            if (!triesAttached) {
+                triesAttached = true;
+                window.Lampa.Listener.follow('app', function (e) { if (e.type === 'ready') start(); });
+            }
+            if (++tries < 1200) setTimeout(start, 100);
+            return;
+        }
+        started = true;
+        boot();
+    }
+    var triesAttached = false;
+    start();
+})();
