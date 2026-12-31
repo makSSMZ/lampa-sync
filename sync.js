@@ -1,4 +1,4 @@
-/* Lampa Sync 0.1.1 — standalone, opt-in. No endpoint or account embedded. */
+/* Lampa Sync 0.2.1 — standalone, opt-in. No endpoint or account embedded. */
 (function () {
     'use strict';
     if (window.__lampaSyncV1) return;
@@ -11,7 +11,7 @@
             return;
         }
         var state = null, database, draft = defaults(), fields = {}, loading = true;
-        var active, timer, busy = false, retry = false, applying = false, note = '';
+        var active, playingLabel, pairing, timer, busy = false, retry = false, applying = false, note = '';
         var uid = 'private_timeline', interval = 15000;
         function notify(msg) { L.Noty.show('Таймкоды · ' + msg); }
         function profile() { return T.filename ? T.filename() : 'file_view'; }
@@ -59,15 +59,21 @@
         function show() {
             var current = state || draft;
             var status = loading ? 'Подождите…' : !database ? 'Нет доступа к IndexedDB' :
-                !state ? 'Отключено. Заполните данные и нажмите «Войти».' :
+                !state ? 'Отключено. Подключитесь по коду или войдите с паролем.' :
                 state.expired ? 'Ключ отозван или истёк. Выйдите и войдите снова.' :
                 !ready() ? 'Пауза. Открыт другой профиль Lampa.' :
                 (note || 'Подключение…') + ' · В очереди ' + Object.keys(state.queue).length;
             var lines = {address: current.url || 'HTTPS-адрес вашего сервера',
+                pair: state ? 'Устройство подключено' : pairing && pairing.code ?
+                    'Код '+pairing.code+' · Введите в кабинете за 5 минут. Нажмите повторно для отмены.' :
+                    'Укажите адрес сервера и получите код для входа без пароля',
                 login: current.login || 'Пользователь сервера таймкодов',
                 connect: state ? 'Устройство подключено. Для смены сервера сначала выйдите.' :
                     'Введите пароль сервера. Пароль не сохраняется.',
-                sync: status, iina: state && state.iina ? 'Включено · нужен плагин в IINA' :
+                sync: status,
+                titles: state && state.titles === true ? 'Включено · сохранять название из карточки при просмотре' :
+                    'Выключено · названия в кабинете появятся после включения на этом устройстве',
+                iina: state && state.iina ? 'Включено · нужен плагин в IINA' :
                     'Выключено · только для Mac с внешним плеером IINA'};
             Object.keys(lines).forEach(function (name) {
                 if (fields[name]) fields[name].find('.settings-param__descr').text(lines[name]);
@@ -94,6 +100,71 @@
                 show();
             });
         }
+        function connected(config, token) {
+            if (!/^[\w-]{43}$/.test(token)) throw Error();
+            config.token = token;
+            state = config; draft = defaults(); loading = false; note = '';
+            persist(); show(); sync(true);
+        }
+        function endPair(p, message) {
+            if (pairing !== p) return;
+            pairing = null; clearTimeout(p.timer); loading = false;
+            if (p.device && !state) request(p,'pair/cancel',{device:p.device}).catch(function () {});
+            show();
+            if (p.dialog && L.Select.opened() && L.Select.render().find('.selectbox__title').text() === p.dialog) {
+                L.Select.close();
+            }
+            if (message) notify(message);
+        }
+        function pollPair(p) {
+            if (pairing !== p) return;
+            if (Date.now() >= p.deadline || p.profile !== profile()) return endPair(p,'Запрос завершён. Получите новый код.');
+            function repeat() {
+                if (pairing === p) p.timer = setTimeout(function () { pollPair(p); }, 4000);
+            }
+            request(p,'pair/poll',{device:p.device}).then(function (reply) {
+                if (reply.pending) return repeat();
+                if (pairing !== p || p.profile !== profile()) {
+                    if (reply.token) request({url:p.url,token:reply.token},'logout',{}).catch(function () {});
+                    return endPair(p);
+                }
+                if (!/^[a-zA-Z0-9._-]{1,48}$/.test(reply.login)) throw Error();
+                connected({url:p.url,login:reply.login,profile:p.profile,rev:{},queue:{},since:0},reply.token);
+                endPair(p,'Устройство подключено');
+            }).catch(function (err) {
+                if (err === 410) endPair(p,'Код больше не действует. Получите новый код.');
+                else repeat();
+            });
+        }
+        function pairDevice() {
+            if (pairing) return endPair(pairing,'Подключение отменено');
+            if (state) return notify('Устройство уже подключено');
+            if (loading || !database) return notify('Проверьте доступ к хранилищу');
+            if (!draft.url) return notify('Сначала укажите адрес сервера');
+            var p = pairing = {url:draft.url,profile:profile(),deadline:Date.now()+300000};
+            loading = true; show();
+            request(p,'pair/start',{}).then(function (reply) {
+                if (pairing !== p) return;
+                if (!/^[0-9]{8}$/.test(reply.code) || !/^[\w-]{43}$/.test(reply.device)) throw Error();
+                p.device = reply.device;
+                p.code = reply.code.slice(0,4)+' '+reply.code.slice(4);
+                show();
+                function cancel() {
+                    p.dialog = null;
+                    endPair(p,'Подключение отменено');
+                    L.Controller.toggle('settings_component');
+                }
+                if (L.Select.render && L.Select.opened && L.Select.close) {
+                    p.dialog = 'Код подключения · '+p.code;
+                    L.Select.show({title:p.dialog, items:[{title:'Отменить подключение',
+                        subtitle:'На телефоне или компьютере откройте кабинет на вашем сервере и нажмите «Подключить устройство». Код действует 5 минут.'}],
+                        onBack:cancel, onSelect:cancel});
+                } else notify('Введите код '+p.code+' в личном кабинете');
+                p.timer = setTimeout(function () { pollPair(p); }, 3000);
+            }).catch(function (err) {
+                endPair(p,err===429?'Попробуйте через минуту':'Сервер недоступен или не поддерживает вход по коду');
+            });
+        }
         function login() {
             if (state || loading || !database) return;
             if (!draft.url || !draft.login) return notify('Заполните адрес и логин');
@@ -101,10 +172,7 @@
                 var config = {url:draft.url, login:draft.login, profile:profile(), rev:{}, queue:{}, since:0};
                 loading = true; show();
                 request(config, 'login', {login:config.login, password:pass}).then(function (reply) {
-                    if (!/^[\w-]{43}$/.test(reply.token)) throw Error();
-                    config.token = reply.token;
-                    state = config; draft = defaults(); loading = false; note = '';
-                    persist(); show(); sync(true);
+                    connected(config, reply.token);
                 }).catch(function (err) {
                     loading = false; show();
                     notify(err === 401 ? 'Проверьте логин и пароль' : err === 429 ?
@@ -121,7 +189,7 @@
             if (!state) return;
             confirmAction('Выйти и удалить ключ и очередь с устройства?', function () {
                 var old = state;
-                state = active = null; note = ''; clearTimeout(timer);
+                state = active = playingLabel = null; note = ''; clearTimeout(timer);
                 persist(); show();
                 request(old, 'logout', {}).then(function () { notify('Устройство отключено'); },
                     function () { notify('Ключ удалён локально. Отзыв на сервере не подтверждён.'); });
@@ -163,8 +231,43 @@
                 if (bulk) { L.Storage.set(profile(), all); T.read(); }
             } finally { applying = false; }
         }
+        // Never use the player title: for torrents it can be a file name.
+        function labelFor(d) {
+            if (!ready() || state.titles !== true || !d || !d.timeline || d.iptv) return;
+            var card = d.card || {}, tl = d.timeline;
+            var title = card.title || card.name || card.original_name || card.original_title || d.first_title;
+            if (typeof title !== 'string' || /[<>\\]|:\/\/|www\.|magnet:|^\/|\.(mkv|avi|mp4|mov|ts|m2ts|webm|torrent)\b/i.test(title)) return;
+            title = Array.from(title.replace(/\s+/g,' ').trim()).slice(0,128).join('');
+            if (!title) return;
+            var label = {title:title};
+            var season = d.season != null ? d.season : tl.season;
+            var episode = d.episode != null ? d.episode : tl.episode;
+            if (/^\d{1,6}$/.test(season) && /^\d{1,6}$/.test(episode) && +episode > 0) {
+                label.season = +season; label.episode = +episode;
+            }
+            return label;
+        }
+        function toggleTitles() {
+            if (!ready()) return notify('Сначала войдите в текущем профиле');
+            if (state.titles === true) {
+                state.titles = false;
+                playingLabel = null;
+                Object.keys(state.queue).forEach(function (k) { delete state.queue[k].label; });
+                persist(); show();
+                return notify('Передача выключена. Уже сохранённые названия останутся на сервере.');
+            }
+            var account = state;
+            confirmAction('Передавать на ваш сервер название из карточки, сезон и серию при просмотре на этом устройстве?', function () {
+                if (state !== account || !ready()) return;
+                state.titles = true;
+                persist(); show(); notify('Названия будут передаваться со следующего запуска видео');
+            });
+        }
         function enqueue(item) {
             if (!ready() || !item) return;
+            if (state.titles === true && active && String(active.hash) === item.hash && playingLabel) {
+                item.label = playingLabel;
+            }
             state.queue[item.hash] = item;
             persist();
             clearTimeout(timer);
@@ -175,9 +278,11 @@
             if (busy) { retry = true; return; }
             busy = true;
             var s = state, sent = {}, changes = [], more = false;
-            Object.keys(s.queue).slice(0,100).forEach(function (key) {
+            Object.keys(s.queue).slice(0,s.titles === true ? 20 : 100).forEach(function (key) {
                 sent[key] = s.queue[key];
-                changes.push(Object.assign({base:s.rev[key] || 0}, sent[key]));
+                var change = Object.assign({base:s.rev[key] || 0}, sent[key]);
+                if (s.titles !== true) delete change.label;
+                changes.push(change);
             });
             request(s, 'sync', {since:s.since, changes:changes}).then(function (reply) {
                 if (s !== state || !ready()) return;
@@ -242,6 +347,8 @@
             if (L.Storage.field(d.torrent_hash ? 'player_torrent' : 'player') !== 'iina') return;
             var item = clean(d.timeline.hash, d.timeline);
             if (!item) return;
+            var label = labelFor(d);
+            if (label) item.label = label;
             var url = L.Torserver && L.Torserver.toPlayUrl ? L.Torserver.toPlayUrl(d.url) : d.url.replace('&preload','&play');
             request(state, 'offer', {mark:item, fp:fingerprint(url)}).catch(function () { notify('IINA · нет связи с сервером'); });
         }
@@ -262,8 +369,11 @@
             var last = T.view(tl.hash, tl);
             tl.time = last.time; tl.duration = last.duration; tl.percent = last.percent;
         });
-        L.Player.listener.follow('start', function (d) { active = ready() && d ? d.timeline : null; });
-        L.Player.listener.follow('destroy', function () { active = null; });
+        L.Player.listener.follow('start', function (d) {
+            active = ready() && d ? d.timeline : null;
+            playingLabel = labelFor(d);
+        });
+        L.Player.listener.follow('destroy', function () { active = playingLabel = null; });
         L.Player.listener.follow('external', offer);
         if (L.PlayerVideo && L.PlayerVideo.listener) L.PlayerVideo.listener.follow('pause', checkpoint);
         setInterval(function () { if (ready()) { checkpoint(); sync(); } }, interval);
@@ -279,16 +389,18 @@
         A.addComponent({component:uid, after:position ? 'player' : undefined, name:'Мои таймкоды',
             icon:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg>'});
         button('address','Адрес сервера','',function () { configure('url','Адрес сервера'); });
+        button('pair','Подключить по коду','',pairDevice);
         button('login','Логин','',function () { configure('login','Логин сервера'); });
         button('connect','Войти с паролем','',login);
         button('sync','Синхронизировать сейчас','',function () { if (ready()) sync(true); else notify('Проверьте подключение и профиль'); });
         button('import','Загрузить прежние таймкоды','Только отсутствующие на сервере. Существующие записи сохранятся.',importLocal);
+        button('titles','Передавать названия','',toggleTitles);
         button('iina','Связь с IINA','',function () {
             if (!ready()) return notify('Сначала войдите');
             state.iina = !state.iina; persist(); show();
         });
         button('logout','Выйти','Удаляет ключ и очередь на этом устройстве. Локальный прогресс останется.',logout);
-        button('info','Как пользоваться · 0.1.1','На всех устройствах войдите под одним логином. В плеере Lampa выберите «Продолжить» или «Спрашивать».',function () {
+        button('info','Как пользоваться · 0.2.1','На всех устройствах войдите под одним логином. В плеере Lampa выберите «Продолжить» или «Спрашивать».',function () {
             notify('Откройте тот же фильм или серию. Интервал обмена — 15 секунд.');
         });
         function failed() { loading = false; database = null; show(); }
