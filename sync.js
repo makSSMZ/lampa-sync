@@ -1,4 +1,4 @@
-/* Lampa Sync 0.2.2 — standalone, opt-in. No endpoint or account embedded. */
+/* Lampa Sync 0.2.3 — standalone, opt-in. No endpoint or account embedded. */
 (function () {
     'use strict';
     if (window.__lampaSyncV1) return;
@@ -70,6 +70,7 @@
                 sync: status,
                 titles: state && state.titles === true ? 'Включено · сохранять название из карточки при просмотре' :
                     'Выключено · названия в кабинете появятся после включения на этом устройстве',
+                restore: restoreStatus || 'Найти названия старых таймкодов в истории этого устройства. Перед отправкой можно проверить список.',
                 iina: state && state.iina ? 'Включено · нужен плагин в IINA' :
                     'Выключено · только для Mac с внешним плеером IINA'};
             Object.keys(lines).forEach(function (name) {
@@ -166,6 +167,7 @@
         function logout() {
             if (!state) return;
             confirmAction('Выйти и удалить ключ и очередь с устройства?', function () {
+                restoreStatus = '';
                 var old = state;
                 state = active = playingLabel = null; note = ''; clearTimeout(timer);
                 persist(); show();
@@ -225,9 +227,159 @@
             }
             return label;
         }
+        // Match only the current Lampa profile's local History cards. No catalogue lookups.
+        var restoring = false, restoreStatus = '';
+        function matchHistory(cards, missing, valid) {
+            var wanted = Object.create(null), byCard = Object.create(null);
+            var hits = Object.create(null), groups = [], jobs = [], pos = 0;
+            missing.forEach(function (m) {
+                if (m.card) (byCard[m.card] || (byCard[m.card] = [])).push(m);
+                else wanted[m.hash] = m;
+            });
+            function hit(group, m, season, episode) {
+                if (!m) return;
+                var label = {title:group.title};
+                if (episode > 0 && season >= 0) { label.season=season; label.episode=episode; }
+                var prev = hits[m.hash];
+                // Different cards or episodes can share a playback ID. Skip ambiguous matches.
+                if (prev === false) return;
+                if (prev && (prev.group !== group || prev.label.episode !== label.episode ||
+                    prev.label.season !== label.season)) hits[m.hash] = false;
+                else hits[m.hash] = {group:group,label:label};
+            }
+            var hash = L.Utils && L.Utils.hash;
+            var needIds = hash && Object.keys(wanted).length;
+            cards.forEach(function (card) {
+                if (!card || typeof card !== 'object') return;
+                var label = labelFor({card:card,timeline:{}});
+                if (!label) return;
+                var tv = !!(card.original_name || card.number_of_seasons || card.first_air_date || card.media_type==='tv');
+                var source = String(card.source || 'tmdb');
+                var id = card.id && ((source==='tmdb'||source==='cub'?'':source+'_')+
+                    (tv?'tv_':'movie_')+card.id).toLowerCase().replace(/[^a-z0-9_]/g,'').slice(0,64);
+                var group = {title:label.title, rows:[], direct:0};
+                groups.push(group);
+                if (id && byCard[id]) byCard[id].forEach(function (m) { hit(group,m,m.season,m.episode); });
+                if (!needIds) return;
+                // The built-in torrent player uses original_title. Timeline can use original_name for TV.
+                var originals = [card.original_title,card.original_name].filter(function (name,i,a) {
+                    return typeof name==='string' && name.trim() && name.length<=300 && a.indexOf(name)===i;
+                });
+                originals.forEach(function (name) {
+                    if (!tv) return hit(group,wanted[hash(name)]);
+                    var seasons = Math.min(80,parseInt(card.number_of_seasons,10)||12);
+                    var episodes = Math.min(500,parseInt(card.number_of_episodes,10)||80);
+                    for (var s=0; s<=seasons; s++) {
+                        jobs.push({group:group,season:s,count:episodes,name:name});
+                    }
+                });
+            });
+            // Yield between chunks to keep the TV responsive.
+            return new Promise(function (resolve,reject) {
+                function run() {
+                    try {
+                        if (!valid()) return reject('cancel');
+                        var end = Date.now()+12, budget=3000;
+                        while (pos<jobs.length && budget>0 && Date.now()<end) {
+                            var job=jobs[pos++], s=job.season, prefix=String(s)+(s>10?':':'');
+                            for (var e=1; e<=job.count; e++) {
+                                var m=wanted[hash(prefix+e+job.name)];
+                                if (m) hit(job.group,m,s,e);
+                            }
+                            budget-=job.count;
+                        }
+                        if (pos<jobs.length) return setTimeout(run,10);
+                        missing.forEach(function (m) {
+                            var match=hits[m.hash];
+                            if (!match) return;
+                            if (m.card) match.group.direct++;
+                            match.group.rows.push({hash:m.hash,rev:m.rev,label:match.label});
+                        });
+                        resolve(groups.filter(function (g) { return g.rows.length; }));
+                    } catch (err) { reject(err); }
+                }
+                run();
+            });
+        }
+        function restoreTitles() {
+            if (!ready()) return notify('Сначала подключите устройство');
+            if (state.titles !== true) return notify('Сначала включите «Передавать названия»');
+            if (restoring) return notify('Восстановление уже выполняется');
+            var cards;
+            try { cards = L.Favorite.get({type:'history'}); } catch (_) {}
+            if (!Array.isArray(cards) || !cards.length) return notify('В истории текущего профиля нет доступных карточек');
+            var account=state, missing=[], saved=0, writing=false;
+            function valid() { return state===account && ready() && account.titles===true; }
+            function back() { L.Controller.toggle('settings_component'); }
+            function finish(message) {
+                restoring=false;
+                restoreStatus=valid()?message:'';
+                show();
+                if (valid()) notify(message);
+            }
+            function failed(err) {
+                if (err===401 && state===account) { account.expired=true; persist(); notify('Доступ отключён. Подключитесь снова.'); }
+                finish(err===403 || err===404 ? 'Для восстановления нужен сервер 0.2.3 или новее' :
+                    (writing?'Подтверждено записей '+saved+'. ':'')+'Не удалось завершить. Повторите поиск.');
+            }
+            function readPage(after) {
+                if (!valid()) throw Error();
+                return request(account,'labels/missing',{after:after}).then(function (page) {
+                    if (!valid()) throw Error();
+                    missing=missing.concat(page.items);
+                    if (page.more && page.after>after) return readPage(page.after);
+                    return matchHistory(cards,missing,valid);
+                });
+            }
+            function send(rows,index) {
+                if (!valid()) return finish('');
+                if (index>=rows.length) return finish('Добавлено названий '+saved+' из '+rows.length+'. Проверьте кабинет.');
+                writing=true;
+                restoreStatus='Сохранение · '+index+' из '+rows.length; show();
+                var batch=rows.slice(index,index+30);
+                request(account,'labels/fill',{items:batch}).then(function (reply) {
+                    saved+=reply.saved;
+                    send(rows,index+batch.length);
+                }).catch(failed);
+            }
+            function preview(groups) {
+                if (!valid()) return finish('');
+                if (!missing.length) return finish('На сервере нет таймкодов без названий');
+                var count=0;
+                var choices=groups.map(function (g) {
+                    count+=g.rows.length;
+                    var title=g.title.replace(/&/g,'&amp;').replace(/\{/g,'&#123;').replace(/\}/g,'&#125;');
+                    return {title:title, checkbox:true, checked:true, rows:g.rows,
+                        subtitle:'Таймкодов '+g.rows.length+' · '+(g.direct===g.rows.length?'по карточке':
+                            g.direct?'по карточке и ID просмотра':'по ID просмотра')};
+                });
+                restoreStatus='Найдено '+count+' из '+missing.length+' · Карточек в истории '+cards.length;
+                restoring=false; show();
+                if (!count) return notify(restoreStatus);
+                L.Select.show({title:'Найдено '+count+' из '+missing.length,
+                    items:[{title:'Сохранить выбранные',save:true,
+                        subtitle:'Проверьте список ниже. Нажмите ОК на названии, чтобы снять галочку.'},
+                        {title:'Отмена'}].concat(choices),onBack:back,
+                    onSelect:function (item) {
+                        back();
+                        if (!item.save || !valid()) return;
+                        var rows=[];
+                        choices.forEach(function (choice) { if (choice.checked) rows=rows.concat(choice.rows); });
+                        if (!rows.length) return notify('Нет выбранных записей');
+                        confirmAction('Отправить названия для '+rows.length+' записей на ваш сервер?',function () {
+                            if (!valid() || restoring) return;
+                            restoring=true; send(rows,0);
+                        });
+                    }});
+            }
+            restoring=true; restoreStatus='Проверяю историю этого профиля…'; show();
+            notify(restoreStatus);
+            readPage(0).then(preview).catch(failed);
+        }
         function toggleTitles() {
             if (!ready()) return notify('Сначала подключитесь в текущем профиле');
             if (state.titles === true) {
+                restoreStatus = '';
                 state.titles = false;
                 playingLabel = null;
                 Object.keys(state.queue).forEach(function (k) { delete state.queue[k].label; });
@@ -371,12 +523,13 @@
         button('sync','Синхронизировать сейчас','',function () { if (ready()) sync(true); else notify('Проверьте подключение и профиль'); });
         button('import','Загрузить прежние таймкоды','Загрузить с этого устройства отсутствующие позиции и проценты просмотра, включая досмотренные. Без названий.',importLocal);
         button('titles','Передавать названия','',toggleTitles);
+        button('restore','Восстановить названия','',restoreTitles);
         button('iina','Связь с IINA','',function () {
             if (!ready()) return notify('Сначала подключите устройство');
             state.iina = !state.iina; persist(); show();
         });
         button('logout','Выйти','Удаляет ключ и очередь на этом устройстве. Локальный прогресс останется.',logout);
-        button('info','Как пользоваться · 0.2.2','Подтвердите коды всех устройств в одном личном кабинете. В плеере Lampa выберите «Продолжить» или «Спрашивать».',function () {
+        button('info','Как пользоваться · 0.2.3','Подтвердите коды всех устройств в одном личном кабинете. В плеере Lampa выберите «Продолжить» или «Спрашивать».',function () {
             notify('Откройте тот же фильм или серию. Интервал обмена — 15 секунд.');
         });
         function failed() { loading = false; database = null; show(); }
