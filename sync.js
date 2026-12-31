@@ -1,4 +1,4 @@
-/* Lampa Sync 0.2.1 — standalone, opt-in. No endpoint or account embedded. */
+/* Lampa Sync 0.2.2 — standalone, opt-in. No endpoint or account embedded. */
 (function () {
     'use strict';
     if (window.__lampaSyncV1) return;
@@ -59,17 +59,14 @@
         function show() {
             var current = state || draft;
             var status = loading ? 'Подождите…' : !database ? 'Нет доступа к IndexedDB' :
-                !state ? 'Отключено. Подключитесь по коду или войдите с паролем.' :
-                state.expired ? 'Ключ отозван или истёк. Выйдите и войдите снова.' :
+                !state ? 'Отключено. Укажите адрес сервера и подключитесь по коду.' :
+                state.expired ? 'Доступ отключён. Нажмите «Выйти», затем подключитесь по коду.' :
                 !ready() ? 'Пауза. Открыт другой профиль Lampa.' :
                 (note || 'Подключение…') + ' · В очереди ' + Object.keys(state.queue).length;
             var lines = {address: current.url || 'HTTPS-адрес вашего сервера',
-                pair: state ? 'Устройство подключено' : pairing && pairing.code ?
+                pair: state ? (state.expired ? 'Доступ отключён. Сначала нажмите «Выйти».' : 'Устройство подключено') : pairing && pairing.code ?
                     'Код '+pairing.code+' · Введите в кабинете за 5 минут. Нажмите повторно для отмены.' :
                     'Укажите адрес сервера и получите код для входа без пароля',
-                login: current.login || 'Пользователь сервера таймкодов',
-                connect: state ? 'Устройство подключено. Для смены сервера сначала выйдите.' :
-                    'Введите пароль сервера. Пароль не сохраняется.',
                 sync: status,
                 titles: state && state.titles === true ? 'Включено · сохранять название из карточки при просмотре' :
                     'Выключено · названия в кабинете появятся после включения на этом устройстве',
@@ -84,14 +81,11 @@
                 field:{name:title, description:description || ' '},
                 onRender:function (item) { fields[key] = item; show(); }, onChange:click});
         }
-        function edit(title, value, password, fn) {
-            L.Input.edit({title:title, value:value || '', password:password, nosave:true,
-                free:true, confirmOnly:true}, function (v) { if (v) fn(v.trim()); });
-        }
-        function configure(key, label) {
-            if (loading || state) return notify('Для смены данных сначала выйдите');
-            edit(label, draft[key], false, function (value) {
-                try { draft[key] = key === 'url' ? server(value) : value; }
+        function configure() {
+            if (loading || state) return notify('Для смены адреса сначала выйдите');
+            L.Input.edit({title:'Адрес сервера',value:draft.url || '',nosave:true,free:true,confirmOnly:true}, function (v) {
+                if (!v || !v.trim()) return;
+                try { draft.url = server(v.trim()); }
                 catch (error) {
                     return notify(error.message === 'local-address' ?
                         'Для локального сервера откройте Lampa на этом компьютере через localhost' :
@@ -128,8 +122,7 @@
                     if (reply.token) request({url:p.url,token:reply.token},'logout',{}).catch(function () {});
                     return endPair(p);
                 }
-                if (!/^[a-zA-Z0-9._-]{1,48}$/.test(reply.login)) throw Error();
-                connected({url:p.url,login:reply.login,profile:p.profile,rev:{},queue:{},since:0},reply.token);
+                connected({url:p.url,profile:p.profile,rev:{},queue:{},since:0},reply.token);
                 endPair(p,'Устройство подключено');
             }).catch(function (err) {
                 if (err === 410) endPair(p,'Код больше не действует. Получите новый код.');
@@ -138,7 +131,7 @@
         }
         function pairDevice() {
             if (pairing) return endPair(pairing,'Подключение отменено');
-            if (state) return notify('Устройство уже подключено');
+            if (state) return notify(state.expired ? 'Сначала нажмите «Выйти»' : 'Устройство уже подключено');
             if (loading || !database) return notify('Проверьте доступ к хранилищу');
             if (!draft.url) return notify('Сначала укажите адрес сервера');
             var p = pairing = {url:draft.url,profile:profile(),deadline:Date.now()+300000};
@@ -163,21 +156,6 @@
                 p.timer = setTimeout(function () { pollPair(p); }, 3000);
             }).catch(function (err) {
                 endPair(p,err===429?'Попробуйте через минуту':'Сервер недоступен или не поддерживает вход по коду');
-            });
-        }
-        function login() {
-            if (state || loading || !database) return;
-            if (!draft.url || !draft.login) return notify('Заполните адрес и логин');
-            edit('Пароль сервера таймкодов', '', true, function (pass) {
-                var config = {url:draft.url, login:draft.login, profile:profile(), rev:{}, queue:{}, since:0};
-                loading = true; show();
-                request(config, 'login', {login:config.login, password:pass}).then(function (reply) {
-                    connected(config, reply.token);
-                }).catch(function (err) {
-                    loading = false; show();
-                    notify(err === 401 ? 'Проверьте логин и пароль' : err === 429 ?
-                        'Повторите через минуту' : 'Нет связи с сервером или неверный ответ');
-                });
             });
         }
         function confirmAction(title, fn) {
@@ -248,7 +226,7 @@
             return label;
         }
         function toggleTitles() {
-            if (!ready()) return notify('Сначала войдите в текущем профиле');
+            if (!ready()) return notify('Сначала подключитесь в текущем профиле');
             if (state.titles === true) {
                 state.titles = false;
                 playingLabel = null;
@@ -320,7 +298,7 @@
             });
         }
         function importLocal() {
-            if (!ready()) return notify('Сначала войдите');
+            if (!ready()) return notify('Сначала подключите устройство');
             confirmAction('Отправить недостающие таймкоды текущего профиля?', function () {
                 if (!ready()) return;
                 var local = L.Storage.get(profile(), {}), n = 0;
@@ -388,19 +366,17 @@
         } catch (_) { /* Other builds append the section at the end. */ }
         A.addComponent({component:uid, after:position ? 'player' : undefined, name:'Мои таймкоды',
             icon:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg>'});
-        button('address','Адрес сервера','',function () { configure('url','Адрес сервера'); });
+        button('address','Адрес сервера','',configure);
         button('pair','Подключить по коду','',pairDevice);
-        button('login','Логин','',function () { configure('login','Логин сервера'); });
-        button('connect','Войти с паролем','',login);
         button('sync','Синхронизировать сейчас','',function () { if (ready()) sync(true); else notify('Проверьте подключение и профиль'); });
-        button('import','Загрузить прежние таймкоды','Только отсутствующие на сервере. Существующие записи сохранятся.',importLocal);
+        button('import','Загрузить прежние таймкоды','Загрузить с этого устройства отсутствующие позиции и проценты просмотра, включая досмотренные. Без названий.',importLocal);
         button('titles','Передавать названия','',toggleTitles);
         button('iina','Связь с IINA','',function () {
-            if (!ready()) return notify('Сначала войдите');
+            if (!ready()) return notify('Сначала подключите устройство');
             state.iina = !state.iina; persist(); show();
         });
         button('logout','Выйти','Удаляет ключ и очередь на этом устройстве. Локальный прогресс останется.',logout);
-        button('info','Как пользоваться · 0.2.1','На всех устройствах войдите под одним логином. В плеере Lampa выберите «Продолжить» или «Спрашивать».',function () {
+        button('info','Как пользоваться · 0.2.2','Подтвердите коды всех устройств в одном личном кабинете. В плеере Lampa выберите «Продолжить» или «Спрашивать».',function () {
             notify('Откройте тот же фильм или серию. Интервал обмена — 15 секунд.');
         });
         function failed() { loading = false; database = null; show(); }
